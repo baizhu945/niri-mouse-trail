@@ -2,6 +2,7 @@
 #define MOUSE_TRAIL_INPUT_H
 
 #include <linux/input.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -9,7 +10,9 @@ extern "C" {
 
 struct input_manager;
 typedef struct { int super, shift, ctrl, alt; } input_modifiers_t;
-typedef void (*input_motion_cb)(void *user, double dx, double dy, int normalized);
+typedef void (*input_motion_cb)(void *user, double dx, double dy, int normalized,
+                                uint64_t event_ms);
+typedef void (*input_desync_cb)(void *user);
 typedef void (*input_key_cb)(void *user, const struct input_event *event,
                              const input_modifiers_t *mods);
 
@@ -18,17 +21,21 @@ typedef void (*input_key_cb)(void *user, const struct input_event *event,
  * must not block or call start/destroy. Callback arguments are borrowed only
  * for the duration of the call. Consumers synchronize their own shared state.
  *
- * normalized=0: raw REL pixels; normalized=1: ABS delta / each valid axis range
- * (an invalid range contributes zero). ABS deltas are delivered at SYN_REPORT.
+ * normalized=0: raw REL device counts (not necessarily logical pixels); normalized=1: ABS delta / each valid axis range
+ * (an invalid range contributes zero). Both deliver one nonzero delta per device
+ * report, with the SYN_REPORT timestamp in CLOCK_MONOTONIC milliseconds.
  * Key callbacks include presses, releases and repeats, including modifiers and
  * non-modifier keys. mods is the OR of all online keyboards' left/right keys,
  * after the event. SYN_DROPPED recovery updates state without synthesizing
- * shortcut callbacks or motion; ABS baselines restart after recovery.
+ * shortcut callbacks or motion; pending motion and ABS baselines are discarded.
+ * desync runs once on entering recovery for an unsuppressed motion stream.
+ * Passing a NULL key callback disables keyboard-only device monitoring.
  */
 struct input_manager *input_manager_create(const char *mouse_path,
                                            const char *keyboard_path,
                                            input_motion_cb motion,
-                                           input_key_cb key, void *user);
+                                           input_key_cb key,
+                                           input_desync_cb desync, void *user);
 /* Returns 0 on thread creation, -1 with errno on failure. No devices is valid;
  * discovery/access failures are retried asynchronously. Calls to lifecycle
  * functions must be serialized by the caller; start may only succeed once. */

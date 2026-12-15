@@ -17,8 +17,8 @@ FILE *g_log_file = NULL;
 int g_log_level = 1;
 static _Atomic unsigned long motions, keys;
 
-static void motion(void *user, double dx, double dy, int normalized) {
-    (void)user; (void)dx; (void)dy; (void)normalized;
+static void motion(void *user, double dx, double dy, int normalized, uint64_t event_ms) {
+    (void)user; (void)dx; (void)dy; (void)normalized; (void)event_ms;
     atomic_fetch_add(&motions, 1);
 }
 static void key(void *user, const struct input_event *event,
@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
     }
     log_init(stderr, 1);
     int before = fd_count();
-    struct input_manager *manager = input_manager_create(NULL, NULL, motion, key, NULL);
+    struct input_manager *manager = input_manager_create(NULL, NULL, motion, key, NULL, NULL);
     if (!manager || input_manager_start(manager) < 0) {
         input_manager_destroy(manager);
         return 1;

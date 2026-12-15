@@ -4,19 +4,9 @@
 
 [English](README.md)
 
-> ⚠️ **重要警告 / Important Warning**
->
-> 本项目使用**环形校准区域**（屏幕中央的 2px 细环）来定期校正光标位置。
-> 该区域虽然仅约 1592 px²（不到屏幕的 0.12%），但在**全屏游戏中可能导致屏幕中央的鼠标点击失灵**（如 FPS 射击、MOBA 等需要频繁点击中央区域的游戏）。
-> 程序启动或跳屏重启后，如果 `wl_pointer` 尚未捕获到光标位置，会暂时保留全屏输入区域等待捕获；等待期间也可能拦截点击。
->
-> **请在进入游戏前运行 `mouse-trail-toggle` 关闭拖尾，游戏结束后再次运行开启。**
->
-> This project uses a **ring-shaped calibration region** (a 2px-thin hollow square at screen center) for periodic cursor position correction.
-> While only ~1592 px² (<0.12% of screen), it may **block mouse clicks at the screen center in fullscreen games** (FPS, MOBA, etc.).
-> 程序启动或跳屏重启后，如果 `wl_pointer` 尚未捕获到光标位置，会暂时保留全屏输入区域等待捕获；等待期间也可能拦截点击。
->
-> **Run `mouse-trail-toggle` to disable the trail before gaming, and again to re-enable after.**
+![版本](https://img.shields.io/badge/version-0.14.0-blue)
+
+> **指针输入：** 拖尾通常允许点击穿透。前台捕获期间，绘制层可能截获窗口上的点击、改变指针焦点或打断拖拽。捕获没有超时限制，直到收到有效的指针事件或被取消才会结束。若不能接受这种干扰，可设置 `foreground_capture=off` 或使用 `--foreground-capture off`（默认开启）。独立的桌面校准表面在露出时仍可能截获壁纸的点击；`mouse-trail-ctl hide` 会关闭两个表面的输入。
 
 ---
 
@@ -25,19 +15,19 @@
 使用 mouse-trail 前请确保满足以下条件：
 
 - **Wayland 合成器** 支持 `wlr-layer-shell-unstable-v1`（niri、Sway、Hyprland、River 等）
-- **输入设备权限**：你的用户必须在 `input` 用户组中才能读取 `/dev/input/event*` 设备
+- **Linux evdev 权限**：进程需要能读取 `/dev/input/event*` 中的指针设备。如果系统通过 `input` 组授予读取权限，可按下例加组（这也可能允许读取其他用户的输入）：
   ```bash
   sudo usermod -aG input $USER
   # 重新登录后生效
   ```
-- **`flat` 加速配置** 以确保鼠标追踪精确。在 niri 中设置：
+- 建议使用 **`flat` 加速配置** 以减少位置偏差。在 niri 中设置：
   ```kdl
   mouse {
       accel-profile "flat"
   }
   ```
 - **evtest**（可选，用于调试输入设备）：`nix-shell -p evtest`
-- **手动编译依赖**：`wayland`、`wayland-protocols`、`wlroots`、`cairo`、`libevdev`、`libudev`、`pkg-config`、`gcc`
+- **手动编译依赖**：`wayland`、`wayland-protocols`、`wlroots`、`cairo`、`libevdev`、`libudev`、`json-c`（Nix：`json_c`）、`pkg-config`、`gcc`
 
 ---
 
@@ -54,13 +44,14 @@
 - **流星尾迹**：头部亮且宽，尾部随 t³ 渐隐、(1−t)² 渐细
 - **两种视觉风格**：流畅彗星线（默认）或离散渐隐小球（可配置）
 - **多显示器**：为每个输出创建独立的 layer surface
-- **输入设备热插拔**：通过 udev 监视鼠标、键盘的接入和移除，无需重启覆盖层；失效句柄立即撤销监听，并定期重试恢复设备
+- **输入设备热插拔**：通过 udev 监视指针设备的接入和移除，无需重启覆盖层；失效句柄立即撤销监听，并定期重试恢复设备
 - **实时控制**：通过 Unix socket 实时切换颜色、宽度、透明度、速度
 - **HSL 彩虹循环**：连续彩虹色拖尾，可调节循环速度
-- **校准后大部分区域点击透传**：中心细环仍可能拦截点击；初次捕获光标前，全表面输入区域也可能拦截点击（见上方警告）
-- **静止渐隐**：鼠标停止约 1 秒后拖尾优雅消失
-- **屏幕边缘钳制**：拖尾位置始终在桌面边界内，与合成器行为一致
-- **逐事件追踪**：逐个处理 evdev 事件，确保快速反转时边缘行为正确
+- **光标校准**：根据 Wayland 指针事件确认实际屏幕与屏内坐标；在前台捕获期间，也能在窗口上方定位。
+
+- **静止渐隐**：按 `length` 设置的毫秒数淡出。
+- **位移估算**：按完整的 Linux evdev 位移报告更新位置估计，并将其限制在屏幕边界内。
+
 - **配置文件**：`~/.config/mouse-trail/config`，支持 `import=` 引入外部配置
 - **主题同步**：自动读取 noctalia 壁纸颜色，实现全局主题一致
 - **Toggle 脚本**：`mouse-trail-toggle` 一次运行开启，再次运行关闭，可绑定快捷键
@@ -94,13 +85,13 @@ home-manager switch
 ### 手动编译
 
 ```bash
-# 依赖：wayland, wayland-protocols, wlroots, cairo, libevdev, libudev, pkg-config, gcc
+# 依赖：wayland, wayland-protocols, wlroots, cairo, libevdev, libudev, json-c, pkg-config, gcc
 make
 ```
 
 生成的可执行文件为 `./mouse-trail`。
 
-`make test` 运行隔离的轨迹与输入设备生命周期回归测试。`make input-probe`
+`make test` 无需桌面或输入设备，覆盖轨迹、evdev 报告、跨输出重定位、前台捕获与释放、三种原生 IPC 和 Wayland 激活窗口通知，以及缓冲区残影回归测试。`make input-probe`
 会另外以只读方式打开有权限的输入设备，不创建覆盖层、不注入鼠标或按键；
 报告区间 CPU 占用，并检查退出后是否释放全部文件描述符。
 实际拔插设备的测试仍需在硬件上进行。
@@ -118,7 +109,7 @@ mouse-trail-ctl help        # 列出所有控制命令
 
 ### Toggle（快捷键绑定）
 
-在 niri / Sway 配置中添加：
+niri 绑定示例：
 
 ```
 Mod+Ctrl+T { spawn-sh "mouse-trail-toggle"; }
@@ -135,11 +126,29 @@ mouse-trail-ctl color-cycle on      # 开启 HSL 彩虹循环
 mouse-trail-ctl color-cycle off     # 关闭
 mouse-trail-ctl show                # 显示拖尾
 mouse-trail-ctl hide                # 隐藏拖尾
-mouse-trail-ctl warp                # 手动触发重启重捕获（跳屏热键已自动处理，一般无需使用）
+mouse-trail-ctl warp                # 在光标跳转后重新定位，不移动光标
 mouse-trail-ctl help                # 显示所有命令及默认值
 ```
 
-> **跳屏追踪是全自动的。** 程序通过 evdev 键盘设备监听跳屏快捷键（Super+Shift+Left/Right、Super+Shift+Ctrl+Left/Right 等，与鼠标是否隐藏无关），检测到后自动重启进程。新实例会一直保留全表面捕获区域，直到 `wl_pointer.enter` 或 `wl_pointer.motion` 提供绝对位置，不再超时回退到第一个屏幕；如果光标处于隐藏状态，等 compositor 后续产生指针事件后再完成校准。
+### 如何检测切屏
+
+Wayland 核心协议没有全局光标跳转事件。以下可选通知只提示**何时重新定位**，不提供光标落点。无需按合成器改写 mouse-trail 配置。
+
+| 环境 | 通知或线索 |
+|---|---|
+| niri | 通过 `NIRI_SOCKET` 事件流检测焦点所在输出的变化。 |
+| Sway 或兼容 Sway IPC 的 Wayland 合成器 | 通过 `SWAYSOCK`（或经同一 Wayland 服务端身份核验的 `I3SOCK`）获取工作区焦点事件与工作区快照，检测焦点是否切换到另一屏；不适用于 i3/X11。 |
+| Hyprland | 从 `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock` 接收 `focusedmon` 事件，检测焦点屏幕变化。 |
+| 无可用原生通知 | 若合成器提供 `zwlr_foreign_toplevel_manager_v1`，且能明确判定激活窗口完全位于另一输出，则将其作为切屏线索。空工作区、跨屏或在所有工作区显示的窗口、激活状态不明确以及未改变激活窗口的跳转都可能漏报。 |
+| 任一受支持的合成器 | 在跳转完成后显式调用 `mouse-trail-ctl warp`。 |
+
+若跳转落在窗口上方且没有相应通知，请在切屏或光标跳转动作的**完成回调**中，确认光标已移动后运行：
+
+```sh
+mouse-trail-ctl warp
+```
+
+例如，若切屏命令会同步等待动作完成，可在 shell 包装脚本中使用 `"$@" && mouse-trail-ctl warp`，将切屏命令及其参数传给脚本。若命令提前返回，请改用完成事件。检测过程不解析快捷键、不保存窗口标题，也不猜测坐标。
 
 ### 命令行选项
 
@@ -148,14 +157,17 @@ mouse-trail --help
 
 选项：
   --config PATH       配置文件路径（默认：~/.config/mouse-trail/config）
-  --device PATH       输入设备（覆盖自动检测）
-  --kbd-device PATH    键盘设备（覆盖自动检测）
+  --device PATH       额外指定的输入设备（仍保留自动检测）
+  --kbd-device PATH    已弃用；仅为兼容而接受此参数，不起作用
+  --calibration-layer background|bottom  桌面校准层（默认：background）
+  --foreground-capture on|off  允许在窗口上方等待指针事件以定位光标（默认：on）
+  --guard-outputs on|off  已弃用；仅为兼容而接受，不起作用
   --color RRGGBB      拖尾颜色（默认：ffffff）
   --alpha N           透明度 0-1（默认：1.0）
   --width N           头部半径（像素，默认：8）
   --length N          拖尾持续时间（毫秒，默认：500）
   --min-speed N       静止检测阈值（像素，默认：2）
-  --smooth-factor N   EMA 滤波系数 0-1（默认：0.6）
+  --smooth-factor N   按时间平滑历史轨迹的系数 0-1（默认：0.6）
   --color-cycle on|off
   --cycle-speed N     彩虹循环周期（秒，默认：5）
   --socket PATH       控制 socket 路径
@@ -178,6 +190,8 @@ width=8
 length=500
 min_speed=2
 smooth_factor=0.6
+calibration_layer=background
+foreground_capture=on
 color_cycle=off
 cycle_speed=5
 trail_style=comet
@@ -211,82 +225,34 @@ import=/path/to/theme.conf
 
 Wayland 刻意阻止客户端查询全局光标位置。这是一项安全特性——恶意客户端不应在用户不知情的情况下追踪光标。然而，这对光标拖尾特效造成了根本性挑战：拖尾本质上需要知道光标在哪里。
 
-**各种方法的权衡：**
+### 哪些表面会接收输入？
 
-| 方法 | 精度 | 点击透传 | 可靠性 |
-|------|------|---------|--------|
-| `wl_pointer`（表面相对坐标） | 完美 | ❌ 阻挡点击 | 仅限自己的表面 |
-| evdev（`/dev/input/event*`） | 良好（flat 加速下 1:1） | ✅ 完全透传 | 始终可用 |
-| `zwp_relative_pointer_manager_v1` | 完美 | ✅ | ❌ niri 不支持 |
+每个输出有两个全屏表面：
 
-**我们的混合方案：**
-- **持续追踪**：逐事件处理原始 evdev 事件，配合屏幕边缘钳制（与合成器行为一致）
-- **启动校准**：一直保持全表面 `wl_pointer` 捕获，直到收到绝对位置
-- **漂移纠正**：环形校准线周期性从合成器获取绝对位置基准
+| 表面 | 输入行为 |
+|---|---|
+| `mouse-trail`（Overlay 层） | 绘制拖尾，通常输入区域为空。前台捕获期间，所有可参与捕获的绘制层同时将各自的整个输出作为输入区域。 |
+| `mouse-trail-calibration`（默认 Background 层） | 静态透明表面。显示时，未被遮挡的区域可接收输入。根据 `wl_pointer.enter` 或 `wl_pointer.motion` 确定所在输出和局部坐标。`hide` 将其输入区域也清空。 |
 
-这是在 Wayland 安全约束下的最优解——我们无法直接查询光标位置，因此将 evdev 追踪与合成器校准机会相结合。
+启动时（包括首个支持指针的 Wayland seat 就绪时）、收到上表所述切屏通知或线索时，或显式执行 `warp` 时，前台捕获会同时开启所有可用绘制层的整个输入区域。键盘焦点和指针不一定在同一屏。绘制层或桌面校准表面收到的首个真实、坐标在表面范围内的 `wl_pointer.enter` 或 `wl_pointer.motion` 事件决定输出和光标位置，并立即清空**所有绘制层**的输入区域。不猜测屏幕中心、不设置中心校准环，也不重启进程。
 
-### 环形校准区域
+若光标被隐藏、锁定，或其他客户端仍持有指针抓取，可能收不到上述事件。捕获会一直等待：没有捕获超时，也没有定时重试。在收到有效事件或取消捕获前，点击都可能被截获。
 
-收到初始绝对位置后，输入区域缩小为每个输出中心的**空心环**（200×200 外框，196×196 内空，2px 线宽）：
+隐藏拖尾、禁用前台捕获、失去指针 seat 或退出进程都会取消捕获。`hide` 还会清空桌面校准表面的输入区域。`show` 只恢复被动校准；此时如需前台捕获，请显式执行 `warp`。普通的 evdev 队列溢出（`SYN_DROPPED`）不会触发前台捕获。非活动屏幕上绝不会常驻输入守卫；旧配置 `guard_outputs=on|off` 不起作用。
 
-```
-    ┌───────────────────────────────────────┐
-    │                                       │
-    │         ███████████████████████        │
-    │         ██                     ██      │
-    │         ██                     ██      │
-    │         ██     中心开放区域     ██      │
-    │         ██    (196×196 px)     ██      │
-    │         ██     完全透传        ██      │
-    │         ██                     ██      │
-    │         ██                     ██      │
-    │         ███████████████████████        │
-    │        ↑ 200×200 外框, 2px 粗 ↑       │
-    │                                       │
-    └───────────────────────────────────────┘
-```
+**如何选层：** `background` 位于 Bottom 层和常见窗口、面板之下。校准表面与 Background 壁纸同层时，两者上下顺序没有跨合成器的保证。可接收输入的壁纸若在校准表面上方，可能挡住校准；反之，校准表面收到 `wl_pointer` 悬停事件时，不能同时把点击转发给下方的壁纸或其他客户端。若 Background 壁纸无需交互，可显式选择 `bottom`，让校准表面位于壁纸上方，但同在 Bottom 层的组件可能收不到点击。
 
-仅 2px 粗的空心方框接收指针事件。环内和环外全部点击透传。
-
-- **外框尺寸**：200×200 px
-- **线宽**：2 px
-- **内部开放区**：196×196 px（正中心完全自由）
-- **总激活面积**：约 1592 px² — 不到 1440×900 表面的 0.12%
-
-**为什么是环？** 闭环保证校准：从中心区域向任意方向离开，必然穿过环线。同时中心 196×196 区域完全开放——屏幕正中的 UI 元素永远不会被阻挡。
-
-**为什么需要校准？** 拖尾通过积分 evdev 原始事件的速度来追踪光标位置（速度 → 位移）。数字积分天然存在浮点误差，长时间运行后误差会累积。当光标穿过环形校准线时，`wl_pointer` 从合成器获取绝对位置基准，瞬间消除累积漂移。
-
-**跳屏（monitor switch）追踪。** niri 的 `focus-monitor-*` 会把光标瞬间传送到目标屏幕**正中央**——恰好落在环的空洞里，环无法直接捕获这次传送。因此程序通过 evdev 键盘设备监听跳屏快捷键（与鼠标是否隐藏无关），检测到后自动重启进程：新实例一直保持全表面捕获区域，直到 `wl_pointer.enter` 或 `wl_pointer.motion` 提供绝对位置，不再超时回退到第一个屏幕。重启由主线程在关闭旧的 Wayland 和输入资源后原地重新执行，避免多线程 fork 竞态和文件描述符泄漏。
-
-**为什么要一直保持全表面？** Wayland 不提供全局光标位置查询。全表面输入区域可以让 `wl_pointer` 在光标静止时也报告绝对位置；捕获成功后再缩小为环形区域，恢复点击透传。
+以作者的一次 niri 只读查询为例：壁纸在 Background 层，eDP 上的 Noctalia 音频可视化组件在 Bottom 层，Waybar 和 Noctalia 面板在 Top 层。当时外接屏上没有 Bottom 层表面；其他布局应以实际情况为准。
 
 ---
 
 ## 架构
 
-```
-所有自动检测到的输入设备 ──► 输入管理线程（poll，逐事件钳制）
-udev 热插拔监视 ──────────► 同一线程增删设备、清除失效句柄
-                           │
-                     trail.pos_x, trail.pos_y
-                     轨迹环形缓冲区（绝对全局坐标）
-                           │
-                           ▼
-   Wayland 连接 ◄── 渲染循环（~60Hz, Cairo→wl_shm）
-        │
-        ▼
-   wlr-layer-shell 叠加层（每个 wl_output 一个表面）
-   （input_region = 空区域 → 点击透传）
-```
-
-### 关键设计决策
-
-- **绝对全局坐标**：轨迹点存储绝对屏幕位置，不做相对平移。消除复合浮点误差。
-- **逐事件处理**：每个 evdev 事件独立处理并钳制边缘，与合成器在屏幕边界的光标行为一致。
-- **从几何信息计算分数倍率**：缩放比通过 `物理像素 / 逻辑像素` 从 output mode 和 layer surface configure 事件中计算，避免 `wl_output.scale` 仅支持整数倍率的限制。
-- **wl_pointer.enter 获取初始位置**：启动时捕获光标的绝对位置（合成器支持时）。若未收到 enter 事件，回退到主显示器中心。
+- **切屏后定位：** 切屏通知、激活窗口提供的线索或 `warp` 命令都可触发所有可用绘制层同时等待指针事件。绘制层或桌面校准表面收到有效事件即可结束捕获；桌面校准表面的输入策略保持独立。
+- **位移估算：** 输入线程轮询指针设备和 udev 监视器。使用 Linux evdev 单调时钟时间戳，累积相对 X/Y 增量，在每个 `SYN_REPORT` 边界合并更新一次。两次 Wayland 观测之间只能估算位置；加速度、缩放和合成器策略都可能造成偏差。
+- **轨迹历史：** 头部固定在最新位置，按经过的时间平滑绝对位置历史。小幅校正保留连续性；位置突变时重置历史，避免在两个屏幕之间画出连线。
+- **渲染：** 由合成器为各输出发送的帧回调驱动 Cairo 绘制到 `wl_shm`。每个缓冲区分别记录局部损坏区域，包括复用时需要擦除的旧轨迹。
+- **输出布局：** 优先使用可选的 `xdg-output` 逻辑原点与尺寸；没有时使用 `wl_output.geometry` 和 layer surface 配置的尺寸。即使两个输出报告重叠的布局，也用实际收到指针事件的表面区分，不在两处重复画头部。
 
 ### 文件结构
 
@@ -295,10 +261,15 @@ mouse-trail/
 ├── src/
 │   ├── log.h                              # 带时间戳的日志宏
 │   ├── trail.h / trail.c                  # 轨迹状态、环形缓冲区、清理
+│   ├── capture.h / capture.c              # 桌面位置校准与过期输入屏障
+│   ├── desktop-sensor.h / desktop-sensor.c # 独立的透明桌面输入表面
+│   ├── focus-source.c / focus-watch.c     # 会话选择与原生切屏通知
+│   ├── wlr-focus.c                        # 可选的跨合成器激活窗口提示
 │   ├── main.c                             # Wayland、Cairo、输入回调、控制、CLI
-│   ├── input.h / input.c                  # 热插拔、设备生命周期、修饰键状态
+│   ├── input.h / input.c                  # 热插拔、设备生命周期、位移报告
 │   ├── wlr-layer-shell-client-protocol.h/c # 预生成的 wlr-layer-shell v1
 │   ├── xdg-shell-client-protocol.c        # 预生成的 xdg-shell（依赖项）
+│   ├── xdg-output-client-protocol.h/c     # 可选逻辑布局协议
 │   └── relative-pointer-client-protocol.h/c # 已生成（未使用，保留参考）
 ├── mouse-trail.nix                        # Nix home-manager 模块
 ├── Makefile                               # 手动 gcc 编译
@@ -317,8 +288,9 @@ mouse-trail/
 | `wayland-protocols` | xdg-shell 协议 |
 | `wlroots` | wlr-layer-shell 协议（代码生成的 XML 源文件） |
 | `cairo` | 共享内存缓冲区上的 2D 渲染 |
-| `libevdev` | 原始鼠标和键盘输入事件读取 |
+| `libevdev` | 读取指针设备的原始位移报告 |
 | `libudev` | 输入设备枚举与热插拔监视 |
+| `json-c`（Nix：`json_c`） | 解析 niri 与 Sway 兼容 IPC 的 JSON 消息 |
 
 ---
 
@@ -339,16 +311,17 @@ mouse-trail/
 
 ### 拖尾出现在错误位置
 
-这发生在合成器启动时未发送 `wl_pointer.enter` 事件的情况（niri 上较常见）。拖尾会保留全输入区域并等待绝对位置，不再直接认定光标在主屏幕中心。跳屏后程序也会自动重启并持续等待捕获；如果光标仍处于隐藏状态，移动鼠标使 compositor 产生指针事件即可完成校准。
+若错过跳转，请在跳转后执行 `mouse-trail-ctl warp`。若指针锁定、光标隐藏或拖拽妨碍定位，请解除锁定或结束拖拽，再移动鼠标。若不想继续等待，可用 `hide` 取消捕获，再用 `show` 恢复被动校准。禁用前台捕获时，请移到露出的桌面重新定位。
 
 ### 拖尾滞后于光标
 
-确保合成器使用 `accel-profile "flat"`（无指针加速度）。拖尾以 1:1 比例追踪原始 evdev 增量。
+可短时使用 `--log-level debug`：`evdev-to-commit` 在窗口上方使用 evdev 估算时，报告从最新位移报告到客户端提交新帧的最大耗时（不是实际上屏时间）；`Pointer anchor` 的 `error=(dx,dy)` 是重新定位前的位置差（逻辑像素，首次捕获无可比值）。前者随负载升高提示帧延迟，后者持续偏大则应检查 `Input queue overrun` 和合成器加速度设置。`flat` 可减少偏差，但原始位移不等于全局光标坐标。
 
 ### 看不到拖尾
 
 1. 检查输入设备：`mouse-trail --device /dev/input/event2`（用 `evtest` 确认设备路径）
 2. 查看日志：`mouse-trail --log-level debug --log-file /tmp/trail.log`
+   将鼠标移到露出的桌面，检查校准表面是否被可接收输入的壁纸遮住。
 3. 确认合成器支持 `wlr-layer-shell-unstable-v1`
 
 ### 彩虹循环颜色不对
@@ -356,6 +329,12 @@ mouse-trail/
 颜色循环使用 HSL 色彩空间插值。`--cycle-speed` 参数控制循环速度（默认：5 秒一个完整周期）。
 
 ---
+
+## 建议的硬件验证步骤
+
+- 在 CPU 或图形负载较高时斜向移动鼠标并反向，观察不同刷新率屏幕上的头部滞后、残影和渐隐是否均匀。
+- 快速连续切屏、隐藏光标后切屏，并尝试落点不在屏幕中心的跳转。恢复移动后，检查拖尾所在屏幕与位置，以及是否出现跨屏连线。
+- 分别在显示和隐藏状态下，比较窗口、面板与交互式桌面组件的点击行为。跳转到被窗口覆盖的屏幕后执行 `warp`：检查拖尾是否在窗口上方的实际光标位置出现，随后点击能否正常穿透。设置 `foreground_capture=off` 检查露出桌面后的被动恢复，再用 `hide` / `show` 检查能否取消捕获。
 
 ## 许可
 

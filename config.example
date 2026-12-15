@@ -18,8 +18,25 @@ length=400
 # Stationary detection threshold in pixels
 min_speed=2
 
-# EMA smoothing factor (0-1, higher = smoother)
+# Smooth only the time-weighted trail history (0-1); never filter the head
 smooth_factor=0.6
+
+# Passive desktop calibration layer: background (default) or bottom.
+# Choose bottom only for a non-interactive Background wallpaper; Bottom widgets may lose clicks.
+calibration_layer=background
+
+# At startup/first pointer seat or on a switch notice, all eligible overlays accept input.
+# Optional notices: niri/Sway-compatible/Hyprland IPC, or an unambiguous cross-output
+# window activation hint via wlr-foreign-toplevel when native notices are unavailable.
+# For missed jumps over windows, run mouse-trail-ctl warp AFTER switching on any
+# supported compositor. Neither notifications nor the hook supply cursor coordinates.
+# The first in-bounds wl_pointer.enter/motion on an overlay or desktop sensor
+# clears all upper input regions. Without a valid observation, there is no timeout.
+# A hidden/locked cursor or retained grab may keep capture armed indefinitely;
+# clicks can be intercepted until observation. Set off for click-sensitive use.
+# Hide, disable, loss of the pointer seat or shutdown cancels capture; show is passive.
+# Old guard_outputs settings are ignored.
+foreground_capture=on
 
 # Auto color cycling (HSL rainbow)
 color_cycle=off

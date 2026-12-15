@@ -3,7 +3,7 @@
 let
   mouse-trail-pkg = pkgs.stdenv.mkDerivation {
     pname = "mouse-trail";
-    version = "0.1.0";
+    version = "0.14.0";
 
     # Keep only build inputs in the store; exclude .git, build/, and local binaries.
     src = lib.cleanSourceWith {
@@ -14,36 +14,18 @@ let
           relative = lib.removePrefix "${root}/" (toString path);
         in
         toString path == root || relative == "src" ||
+        builtins.elem relative [ "Makefile" "tests" ] ||
+        (lib.hasPrefix "tests/" relative && lib.hasSuffix ".c" relative) ||
         (lib.hasPrefix "src/" relative &&
           (lib.hasSuffix ".c" relative || lib.hasSuffix ".h" relative));
     };
 
     nativeBuildInputs = with pkgs; [ pkg-config ];
-    buildInputs = with pkgs; [ wayland cairo libevdev systemd ];
+    buildInputs = with pkgs; [ wayland cairo libevdev systemd json_c ];
 
-    buildPhase = ''
-      mkdir -p build
-      CFLAGS="$NIX_CFLAGS_COMPILE $(pkg-config --cflags wayland-client cairo libevdev libudev) -Wall -Wextra -O2 -g -Isrc -pthread"
-      LIBS="$(pkg-config --libs wayland-client cairo libevdev libudev) -lm -pthread"
-
-      gcc $CFLAGS -c src/input.c -o build/input.o
-      gcc $CFLAGS -c src/trail.c -o build/trail.o
-      gcc $CFLAGS -c src/wlr-layer-shell-client-protocol.c -o build/wlr-layer-shell.o
-      gcc $CFLAGS -c src/xdg-shell-client-protocol.c -o build/xdg-shell.o
-      gcc $CFLAGS -c src/main.c -o build/main.o
-      gcc build/input.o build/trail.o build/wlr-layer-shell.o build/xdg-shell.o build/main.o \
-        -o mouse-trail $LIBS
-    '';
-
+    # Use the same objects and offline regression suite as a manual build.
     doCheck = true;
-    checkPhase = ''
-      runHook preCheck
-      gcc $CFLAGS -DTRAIL_TEST src/trail.c -o build/trail_test -lm
-      build/trail_test
-      gcc $CFLAGS -DINPUT_TEST src/input.c -o build/input_test $LIBS
-      build/input_test
-      runHook postCheck
-    '';
+    checkTarget = "test";
 
     installPhase = ''
       mkdir -p $out/bin
@@ -218,7 +200,7 @@ let
         echo "  speed N           Set trail duration in ms (default: 500)"
         echo "  color-cycle on|off  Enable/disable color cycling (default: off)"
         echo "  show / hide       Show or hide trail"
-        echo "  warp              Trigger full-screen recapture (for monitor switch)"
+        echo "  warp              Re-anchor after switching outputs; wait for the actual pointer"
         echo "  help              Show this help"
         exit 0
     fi

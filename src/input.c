@@ -41,7 +41,7 @@ struct input_node {
     int keyboard, suppressed, syncing, backlog;
     enum motion_kind motion;
     int abs_has[2];
-    double abs_last[2], abs_pending[2];
+    double abs_last[2], pending[2];
 #ifdef INPUT_TEST
     int (*test_next)(struct input_node *, unsigned, struct input_event *);
     void *test_data;
@@ -52,6 +52,7 @@ struct input_manager {
     char *mouse_path, *keyboard_path;
     input_motion_cb motion;
     input_key_cb key;
+    input_desync_cb desync;
     void *user;
     pthread_t thread;
     int started, wake_fd;
@@ -81,10 +82,10 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-static void reset_abs(struct input_node *n) {
+static void reset_motion(struct input_node *n) {
     memset(n->abs_has, 0, sizeof(n->abs_has));
     memset(n->abs_last, 0, sizeof(n->abs_last));
-    memset(n->abs_pending, 0, sizeof(n->abs_pending));
+    memset(n->pending, 0, sizeof(n->pending));
 }
 
 /* Idempotent: never leave dead descriptors or their key state in the poll set. */
@@ -106,7 +107,7 @@ static void release_device(struct input_node *n) {
     }
     n->keyboard = n->suppressed = n->syncing = n->backlog = 0;
     n->motion = MOTION_NONE;
-    reset_abs(n);
+    reset_motion(n);
 }
 
 static void forget_node(struct input_node **link) {
@@ -132,7 +133,7 @@ static void classify(struct input_node *n) {
     enum motion_kind old = n->motion;
     n->motion = n->rel_mouse || (n->rel_xy && (n->explicit_roles & EXPLICIT_MOUSE))
               ? MOTION_REL : n->abs_xy ? MOTION_ABS : MOTION_NONE;
-    if (old != n->motion) reset_abs(n);
+    if (old != n->motion) reset_motion(n);
 }
 
 /* phys is a motion preference, NOT device identity. Keep suppressed REL nodes
@@ -149,6 +150,7 @@ static void update_preferences(struct input_manager *m) {
                 continue;
             const char *other = libevdev_get_phys(a->dev);
             if (other && strcmp(phys, other) == 0) {
+                reset_motion(n);
                 n->suppressed = 1;
                 break;
             }
@@ -177,32 +179,34 @@ static void process_event(struct input_manager *m, struct input_node *n,
         m->key(m->user, ev, &mods);
     }
     if (n->suppressed || n->motion == MOTION_NONE) return;
-    if (n->motion == MOTION_REL) {
-        if (ev->type == EV_REL && (ev->code == REL_X || ev->code == REL_Y) &&
-            ev->value && m->motion)
-            m->motion(m->user, ev->code == REL_X ? ev->value : 0,
-                      ev->code == REL_Y ? ev->value : 0, 0);
-        return;
-    }
-    if (ev->type == EV_ABS && (ev->code == ABS_X || ev->code == ABS_Y)) {
+    if (n->motion == MOTION_REL && ev->type == EV_REL &&
+        (ev->code == REL_X || ev->code == REL_Y)) {
+        n->pending[ev->code == REL_Y] += ev->value;
+    } else if (n->motion == MOTION_ABS && ev->type == EV_ABS &&
+               (ev->code == ABS_X || ev->code == ABS_Y)) {
         unsigned axis = ev->code == ABS_Y;
-        if (n->abs_has[axis]) n->abs_pending[axis] += ev->value - n->abs_last[axis];
+        if (n->abs_has[axis]) n->pending[axis] += ev->value - n->abs_last[axis];
         n->abs_last[axis] = ev->value;
         n->abs_has[axis] = 1;
     } else if (ev->type == EV_KEY && ev->code == BTN_TOUCH && !ev->value) {
-        reset_abs(n);
+        reset_motion(n);
     } else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
-        double delta[2] = {0};
+        double delta[2] = {n->pending[0], n->pending[1]};
+        int normalized = n->motion == MOTION_ABS;
         for (unsigned axis = 0; axis < 2; axis++) {
+            n->pending[axis] = 0;
+            if (!normalized) continue;
             unsigned code = axis ? ABS_Y : ABS_X;
             /* Convert before subtracting, so extreme signed ranges cannot wrap. */
             double range = (double)libevdev_get_abs_maximum(n->dev, code) -
                            (double)libevdev_get_abs_minimum(n->dev, code);
-            if (range > 0) delta[axis] = n->abs_pending[axis] / range;
-            n->abs_pending[axis] = 0;
+            delta[axis] = range > 0 ? delta[axis] / range : 0;
         }
-        if (m->motion && (delta[0] || delta[1]))
-            m->motion(m->user, delta[0], delta[1], 1);
+        if (m->motion && (delta[0] || delta[1])) {
+            uint64_t ms = (uint64_t)ev->input_event_sec * 1000 +
+                          (uint64_t)ev->input_event_usec / 1000;
+            m->motion(m->user, delta[0], delta[1], normalized, ms);
+        }
     }
 }
 
@@ -213,11 +217,12 @@ static int next_event(struct input_node *n, unsigned flags, struct input_event *
     return libevdev_next_event(n->dev, flags, ev);
 }
 
-static void device_error(struct input_node *n, int error) {
+static void device_error(struct input_manager *m, struct input_node *n, int error) {
     LOG_WARN("Input removed/unavailable: %s (%s)", n->path, strerror(error));
     release_device(n);
     n->inspected = 0;
     n->retry_at = now_ms() + SCAN_MS;
+    update_preferences(m);
 }
 
 static void drain_device(struct input_manager *m, struct input_node *n) {
@@ -231,14 +236,16 @@ static void drain_device(struct input_manager *m, struct input_node *n) {
             if (!n->syncing) {
                 LOG_WARN("Input queue overrun: %s; resynchronizing", n->path);
                 n->syncing = 1;
-                reset_abs(n);
+                reset_motion(n);
+                if (m->desync && !n->suppressed && n->motion != MOTION_NONE)
+                    m->desync(m->user);
             }
             /* libevdev updates its per-device state. Synthetic sync events
              * must not move the cursor or fire monitor-switch shortcuts. */
             continue;
         }
         if (rc == LIBEVDEV_READ_STATUS_SUCCESS) {
-            if (n->syncing) { n->syncing = 0; reset_abs(n); }
+            if (n->syncing) { n->syncing = 0; reset_motion(n); }
             process_event(m, n, &ev);
             continue;
         }
@@ -246,12 +253,12 @@ static void drain_device(struct input_manager *m, struct input_node *n) {
         if (rc == -EAGAIN) {
             if (n->syncing) {
                 n->syncing = 0;
-                reset_abs(n);
+                reset_motion(n);
                 n->backlog = 1; /* A normal event may already be buffered. */
             }
             return;
         }
-        device_error(n, rc < 0 ? -rc : EIO);
+        device_error(m, n, rc < 0 ? -rc : EIO);
         return;
     }
     /* libevdev may have buffered events although the kernel fd is no longer
@@ -263,7 +270,7 @@ static void handle_device_poll(struct input_manager *m, struct input_node *n,
                                short revents) {
     if (n->fd < 0 || !n->dev) return;
     if (revents & (POLLHUP | POLLERR | POLLNVAL)) {
-        device_error(n, revents & POLLNVAL ? EBADF : ENODEV);
+        device_error(m, n, revents & POLLNVAL ? EBADF : ENODEV);
         return; /* Never read a descriptor reporting a fatal poll condition. */
     }
     if ((revents & POLLIN) || n->backlog) drain_device(m, n);
@@ -288,7 +295,11 @@ static int identity_relation(struct input_node *n, const char *path,
     return 1;
 }
 
-static void try_open(struct input_node *n, uint64_t now) {
+static int wanted(struct input_manager *m, struct input_node *n) {
+    return n->motion != MOTION_NONE || (m->key && n->keyboard);
+}
+
+static void try_open(struct input_manager *m, struct input_node *n, uint64_t now) {
     if (n->dev || n->inspected || now < n->retry_at) return;
     int fd = open(n->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     int error = fd < 0 ? errno : 0;
@@ -299,6 +310,8 @@ static void try_open(struct input_node *n, uint64_t now) {
         else if (!same_inode(&st, &n->identity)) error = ENODEV;
         else {
             int rc = libevdev_new_from_fd(fd, &dev);
+            /* Never interpret default realtime timestamps as monotonic. */
+            if (rc == 0) rc = libevdev_set_clock_id(dev, CLOCK_MONOTONIC);
             if (rc < 0) error = -rc;
         }
     }
@@ -317,7 +330,7 @@ static void try_open(struct input_node *n, uint64_t now) {
     n->warned = 0;
     n->inspected = 1;
     classify(n);
-    if (!n->keyboard && n->motion == MOTION_NONE && !n->explicit_roles) {
+    if (!wanted(m, n)) {
         /* Cache the inspected identity, not the descriptor: fallback scans do
          * not repeatedly open nonmatching switches/consumer-control nodes. */
         release_device(n);
@@ -372,7 +385,7 @@ static void discover_path(struct input_manager *m, const char *path, unsigned ro
         if (!n->dev) n->inspected = 0;
     }
     n->explicit_roles |= roles;
-    try_open(n, now);
+    try_open(m, n, now);
 out:
     free(canonical);
     free(syspath);
@@ -391,7 +404,7 @@ static void rescan(struct input_manager *m, uint64_t now) {
         n->explicit_roles = 0;
     }
     discover_path(m, m->mouse_path, EXPLICIT_MOUSE, now);
-    discover_path(m, m->keyboard_path, EXPLICIT_KEYBOARD, now);
+    if (m->key) discover_path(m, m->keyboard_path, EXPLICIT_KEYBOARD, now);
     int complete = 0;
     struct udev_enumerate *enumerate = m->udev ? udev_enumerate_new(m->udev) : NULL;
     if (enumerate && udev_enumerate_add_match_subsystem(enumerate, "input") >= 0 &&
@@ -412,7 +425,7 @@ static void rescan(struct input_manager *m, uint64_t now) {
         struct input_node *n = *link;
         if (complete && !n->seen) { forget_node(link); continue; }
         classify(n);
-        if (n->dev && !n->keyboard && n->motion == MOTION_NONE && !n->explicit_roles)
+        if (n->dev && !wanted(m, n))
             release_device(n);
         link = &n->next;
     }
@@ -591,10 +604,8 @@ static void *input_worker(void *arg) {
         for (nfds_t i = 2; i < count; i++)
             if (m->pollfds[i].revents & (POLLHUP | POLLERR | POLLNVAL))
                 handle_device_poll(m, m->pollnodes[i], m->pollfds[i].revents);
-        update_preferences(m);
         for (nfds_t i = 2; i < count; i++)
             handle_device_poll(m, m->pollnodes[i], m->pollfds[i].revents);
-        update_preferences(m);
         short monitor_events = m->pollfds[1].revents;
         if (monitor_events & (POLLHUP | POLLERR | POLLNVAL)) {
             LOG_WARN("Input udev monitor disconnected");
@@ -606,7 +617,8 @@ static void *input_worker(void *arg) {
 }
 
 struct input_manager *input_manager_create(const char *mouse_path, const char *keyboard_path,
-                                           input_motion_cb motion, input_key_cb key, void *user) {
+                                           input_motion_cb motion, input_key_cb key,
+                                           input_desync_cb desync, void *user) {
     struct input_manager *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
     m->wake_fd = -1;
@@ -622,6 +634,7 @@ struct input_manager *input_manager_create(const char *mouse_path, const char *k
     if (m->wake_fd < 0) goto fail;
     m->motion = motion;
     m->key = key;
+    m->desync = desync;
     m->user = user;
     return m;
 fail: {
@@ -666,19 +679,25 @@ FILE *g_log_file = NULL;
 int g_log_level = 3;
 
 struct test_capture {
-    unsigned motions, keys;
+    unsigned motions, keys, desyncs;
+    uint64_t event_ms;
     double dx, dy;
     int normalized;
     input_modifiers_t mods;
     struct input_event key;
 };
 
-static void test_motion(void *user, double dx, double dy, int normalized) {
+static void test_desync(void *user) {
+    ((struct test_capture *)user)->desyncs++;
+}
+
+static void test_motion(void *user, double dx, double dy, int normalized, uint64_t event_ms) {
     struct test_capture *c = user;
     c->motions++;
     c->dx = dx;
     c->dy = dy;
     c->normalized = normalized;
+    c->event_ms = event_ms;
 }
 
 static void test_key(void *user, const struct input_event *ev, const input_modifiers_t *mods) {
@@ -729,6 +748,13 @@ static void test_send(struct input_manager *m, struct input_node *n,
     process_event(m, n, &ev);
 }
 
+static void test_report(struct input_manager *m, struct input_node *n, long us) {
+    struct input_event ev = {.type = EV_SYN, .code = SYN_REPORT};
+    ev.input_event_sec = 123;
+    ev.input_event_usec = us;
+    process_event(m, n, &ev);
+}
+
 struct test_step { int rc; unsigned type, code; int value; };
 struct test_script { const struct test_step *steps; size_t count, pos; unsigned calls, sync_calls; int endless; };
 
@@ -751,7 +777,7 @@ static int test_next(struct input_node *n, unsigned flags, struct input_event *e
 static void test_fatal_fds(void) {
     const short conditions[] = {POLLHUP, POLLNVAL, POLLERR, 0};
     for (size_t i = 0; i < sizeof(conditions) / sizeof(conditions[0]); i++) {
-        struct input_manager *m = input_manager_create(NULL, NULL, NULL, NULL, NULL);
+        struct input_manager *m = input_manager_create(NULL, NULL, NULL, NULL, NULL, NULL);
         assert(m);
         struct input_node *n = test_node(m, 1, 0, 0);
         struct test_step step = {.rc = -ENODEV};
@@ -793,7 +819,7 @@ static void test_fatal_fds(void) {
 
 static void test_modifiers(void) {
     struct test_capture c = {0};
-    struct input_manager *m = input_manager_create(NULL, NULL, NULL, test_key, &c);
+    struct input_manager *m = input_manager_create(NULL, NULL, NULL, test_key, NULL, &c);
     assert(m);
     struct input_node *a = test_node(m, 1, 0, 0), *b = test_node(m, 1, 0, 0);
     unsigned pairs[][2] = {{KEY_LEFTMETA, KEY_RIGHTMETA}, {KEY_LEFTSHIFT, KEY_RIGHTSHIFT},
@@ -819,7 +845,7 @@ static void test_modifiers(void) {
 
 static void test_abs_sync_and_budget(void) {
     struct test_capture c = {0};
-    struct input_manager *m = input_manager_create(NULL, NULL, test_motion, test_key, &c);
+    struct input_manager *m = input_manager_create(NULL, NULL, test_motion, test_key, test_desync, &c);
     assert(m);
     struct input_node *a = test_node(m, 1, 0, 1);
     test_send(m, a, EV_ABS, ABS_X, 100);
@@ -827,8 +853,8 @@ static void test_abs_sync_and_budget(void) {
     assert(c.motions == 0);
     test_send(m, a, EV_ABS, ABS_X, 200);
     test_send(m, a, EV_ABS, ABS_Y, -300);
-    test_send(m, a, EV_SYN, SYN_REPORT, 0);
-    assert(c.motions == 1 && c.normalized && fabs(c.dx - .1) < 1e-9 && c.dy == 0);
+    test_report(m, a, 456789);
+    assert(c.event_ms == 123456 && c.motions == 1 && c.normalized && fabs(c.dx - .1) < 1e-9 && c.dy == 0);
     test_send(m, a, EV_ABS, ABS_Y, -100);
     test_send(m, a, EV_SYN, SYN_REPORT, 0);
     assert(c.motions == 2 && c.dx == 0 && fabs(c.dy - .1) < 1e-9);
@@ -854,7 +880,7 @@ static void test_abs_sync_and_budget(void) {
     unsigned keys = c.keys;
     drain_device(m, a);
     assert(!a->syncing && a->backlog && !a->abs_has[0] && !a->abs_has[1]);
-    assert(c.motions == 2 && c.keys == keys && s.sync_calls == 3);
+    assert(c.motions == 2 && c.keys == keys && s.sync_calls == 3 && c.desyncs == 1);
     handle_device_poll(m, a, 0); /* Buffered normal events, no new POLLIN. */
     assert(!a->backlog && c.motions == 2 && c.key.code == KEY_A && c.mods.shift);
     test_send(m, a, EV_ABS, ABS_Y, 1200);
@@ -878,13 +904,17 @@ static void test_abs_sync_and_budget(void) {
     drain_device(m, a);
     assert(!a->syncing && a->backlog && !modifiers(m).shift && c.keys == keys);
     drain_device(m, a);
-    assert(!a->backlog);
+    assert(!a->backlog && c.desyncs == 2);
     struct input_node *r = test_node(m, 0, 1, 0);
     struct test_script endless = {.endless = 1};
     r->test_next = test_next;
     r->test_data = &endless;
     drain_device(m, r);
-    assert(endless.calls == READ_BUDGET && r->backlog && !c.normalized);
+    assert(endless.calls == READ_BUDGET && r->backlog && c.motions == 3);
+    test_send(m, r, EV_REL, REL_Y, -2);
+    test_report(m, r, 789123);
+    assert(c.motions == 4 && !c.normalized && c.dx == READ_BUDGET && c.dy == -2 &&
+           c.event_ms == 123789);
     nfds_t count;
     int backlog;
     assert(build_pollset(m, &count, &backlog) == 0 && backlog && poll_timeout(m, now_ms(), backlog) == 0);
@@ -892,9 +922,48 @@ static void test_abs_sync_and_budget(void) {
     puts("PASS ABS/SYNC: independent axes, touch/recovery baselines, ranges, bounded buffered reads");
 }
 
+static void test_rel_reports(void) {
+    struct test_capture c = {0};
+    struct input_manager *m = input_manager_create(NULL, NULL, test_motion, NULL, test_desync, &c);
+    assert(m);
+    struct input_node *r = test_node(m, 0, 1, 0), *s = test_node(m, 0, 1, 0);
+    struct input_node *k = test_node(m, 1, 0, 0);
+    assert(!wanted(m, k) && wanted(m, r));
+    test_send(m, r, EV_REL, REL_X, 6);
+    test_send(m, s, EV_REL, REL_Y, 3);
+    test_send(m, r, EV_REL, REL_X, -1);
+    test_report(m, s, 2315);
+    assert(c.motions == 1 && c.dx == 0 && c.dy == 3 && c.event_ms == 123002);
+    test_report(m, r, 4040);
+    assert(c.motions == 2 && c.dx == 5 && c.dy == 0 && c.event_ms == 123004);
+    test_send(m, r, EV_REL, REL_Y, -2);
+    test_report(m, r, 4041); /* Equal millisecond stamps are still distinct reports. */
+    assert(c.motions == 3 && c.dx == 0 && c.dy == -2 && c.event_ms == 123004);
+    test_send(m, r, EV_REL, REL_X, 123);
+    const struct test_step steps[] = {
+        {LIBEVDEV_READ_STATUS_SYNC, EV_SYN, SYN_DROPPED, 0},
+        {LIBEVDEV_READ_STATUS_SYNC, EV_SYN, SYN_REPORT, 0},
+        {-EAGAIN, 0, 0, 0}
+    };
+    struct input_node *nodes[] = {r, k, s};
+    s->suppressed = 1;
+    for (unsigned i = 0; i < 3; i++) {
+        struct test_script script = {.steps = steps, .count = 3};
+        nodes[i]->test_next = test_next;
+        nodes[i]->test_data = &script;
+        drain_device(m, nodes[i]);
+        nodes[i]->test_data = NULL;
+        assert(c.desyncs == 1);
+    }
+    test_report(m, r, 9999);
+    assert(c.motions == 3);
+    input_manager_destroy(m);
+    puts("PASS REL: per-device report sums, ordered timestamps, relevant overruns only");
+}
+
 static void test_preferences_and_identity(void) {
     struct test_capture c = {0};
-    struct input_manager *m = input_manager_create(NULL, NULL, test_motion, test_key, &c);
+    struct input_manager *m = input_manager_create(NULL, NULL, test_motion, test_key, test_desync, &c);
     assert(m);
     struct input_node *r = test_node(m, 0, 1, 0);
     struct input_node *a = test_node(m, 0, 0, 1);
@@ -909,12 +978,14 @@ static void test_preferences_and_identity(void) {
     test_send(m, k, EV_KEY, KEY_A, 1);
     assert(c.keys == 2 && c.mods.super);
     test_send(m, k, EV_REL, REL_X, 1);
+    test_report(m, k, 0);
     assert(c.motions == 0); /* Motion preference must not discard keyboard events. */
     release_device(a);
     update_preferences(m);
     assert(!r->suppressed && !k->suppressed);
     test_send(m, k, EV_REL, REL_X, 1);
-    assert(c.motions == 1 && !c.normalized);
+    test_report(m, k, 0);
+    assert(c.motions == 1 && !c.normalized && c.dx == 1);
     r->syspath = strdup("/sys/test/input1/event100");
     r->identity = (struct stat){.st_rdev = 123, .st_dev = 1, .st_ino = 10};
     struct stat st = r->identity;
@@ -932,7 +1003,7 @@ static void test_preferences_and_identity(void) {
 
 static void test_empty_and_lifecycle(void) {
     char mouse[] = "copied-mouse", keyboard[] = "copied-keyboard";
-    struct input_manager *m = input_manager_create(mouse, keyboard, NULL, NULL, NULL);
+    struct input_manager *m = input_manager_create(mouse, keyboard, NULL, NULL, NULL, NULL);
     assert(m);
     mouse[0] = keyboard[0] = 'X';
     assert(!strcmp(m->mouse_path, "copied-mouse") && !strcmp(m->keyboard_path, "copied-keyboard"));
@@ -956,7 +1027,7 @@ static void test_empty_and_lifecycle(void) {
     assert(now_ms() - before < 1000); /* eventfd wakes the indefinitely blocked poll. */
     close(timer);
     close(ready);
-    m = input_manager_create(NULL, NULL, NULL, NULL, NULL);
+    m = input_manager_create(NULL, NULL, NULL, NULL, NULL, NULL);
     assert(m);
     nfds_t count;
     int backlog;
@@ -973,6 +1044,7 @@ int main(void) {
     test_fatal_fds();
     test_modifiers();
     test_abs_sync_and_budget();
+    test_rel_reports();
     test_preferences_and_identity();
     test_empty_and_lifecycle();
     puts("All INPUT_TEST tests passed (no real input devices accessed).");
